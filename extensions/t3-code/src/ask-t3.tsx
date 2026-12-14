@@ -510,21 +510,7 @@ export default function Command() {
       if (!options.focus) {
         return;
       }
-      const outcome = await focusThread({
-        id: threadId,
-        title,
-        projectTitle: project.title,
-        branch: envMode === "worktree" ? branch : null,
-      });
-      if (outcome === "ambiguous") {
-        await showHUD(
-          "Session started - several threads match, pick it in the T3 Code palette",
-        );
-      } else if (outcome === "unfocused") {
-        await showHUD(
-          "Session started - T3 Code lost focus, pick it in its palette",
-        );
-      }
+      await focusThread(threadId);
     } catch (focusError) {
       // The Raycast window is already closed, so a toast would go unseen.
       await showHUD(

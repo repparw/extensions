@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { access, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, basename, isAbsolute, join } from "node:path";
+import { extname, basename, join } from "node:path";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { getPreferenceValues, open } from "@raycast/api";
 import { openRpc, RpcConnection } from "./rpc";
-import { registeredThreadLink, threadDeepLink } from "./thread-links";
+import { registeredThreadLink } from "./thread-links";
 
 const run = promisify(execFile);
 
@@ -720,161 +720,33 @@ async function appName(): Promise<string> {
     : NIGHTLY_APP;
 }
 
-/** The URL handler belongs to the desktop app, which may differ from a custom server. */
-async function installedAppVersion(name: string): Promise<string | undefined> {
-  const bundles = isAbsolute(name)
-    ? [name]
-    : [
-        join("/Applications", `${name}.app`),
-        join(homedir(), "Applications", `${name}.app`),
-      ];
-  for (const bundle of bundles) {
-    try {
-      const { stdout } = await run("/usr/bin/plutil", [
-        "-extract",
-        "CFBundleShortVersionString",
-        "raw",
-        "-o",
-        "-",
-        join(bundle, "Contents", "Info.plist"),
-      ]);
-      return stdout.trim() || undefined;
-    } catch {
-      // Older or nonstandard installations retain the command-palette fallback.
-    }
-  }
-  return undefined;
-}
-
-const escapeForAppleScript = (value: string) =>
-  value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-
-/** What the T3 command palette knows about a thread. */
-export type PaletteThread = {
-  id: string;
-  title: string;
-  projectTitle: string | undefined;
-  branch: string | null;
-};
-
-// Legacy palette matching for desktop versions that predate thread deep links.
-const normalizeSearchText = (value: string) =>
-  value
-    .normalize("NFKD")
-    .replace(/\p{M}/gu, "")
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .trim();
-
-export const paletteQuery = (thread: PaletteThread) =>
-  [thread.title, thread.projectTitle, thread.branch]
-    .filter((part): part is string => Boolean(part))
-    .join(" ");
-
-/** The palette lists a thread when every query token appears somewhere in its
- * title, project title or branch. */
-export function paletteMatchCount(
-  threads: PaletteThread[],
-  query: string,
-): number {
-  const tokens = normalizeSearchText(query).split(" ");
-  return threads.filter((thread) => {
-    const haystack = normalizeSearchText(
-      [thread.title, thread.projectTitle ?? "", thread.branch ?? ""].join(" "),
-    );
-    return tokens.every((token) => haystack.includes(token));
-  }).length;
-}
-
-export function paletteThreads(snapshot: ShellSnapshot): PaletteThread[] {
-  const projectTitles = new Map(
-    snapshot.projects.map((project) => [project.id, project.title]),
-  );
-  return liveThreads(snapshot).map((thread) => ({
-    id: thread.id,
-    title: thread.title,
-    projectTitle: projectTitles.get(thread.projectId),
-    branch: thread.branch,
-  }));
-}
-
-/** Open by ID; keep palette navigation for older macOS installations. */
+/** Open the exact thread without typing into the desktop command palette. */
 export async function focusThread(
-  target: PaletteThread,
+  threadId: string,
   server?: Server,
-): Promise<"opened" | "ambiguous" | "unfocused"> {
+): Promise<void> {
   const { environmentId } = await serverDescriptor(
     server?.origin ?? (await resolveOrigin()),
     server?.token,
   );
-  if (process.platform !== "darwin") {
-    const url = registeredThreadLink(environmentId, target.id);
-    if (!url) {
-      throw new Error(
-        "This T3 Code server did not provide a valid thread link.",
-      );
+  const url = registeredThreadLink(environmentId, threadId);
+  if (!url) {
+    throw new Error("This T3 Code server did not provide a valid thread link.");
+  }
+  try {
+    if (process.platform === "darwin") {
+      await run("/usr/bin/open", ["-a", await appName(), url]);
+    } else if (process.platform === "linux") {
+      await run("xdg-open", [url]);
+    } else {
+      await open(url);
     }
-    try {
-      if (process.platform === "linux") {
-        await run("xdg-open", [url]);
-      } else {
-        await open(url);
-      }
-    } catch (cause) {
-      throw new Error(
-        "Could not open the thread. Install a recent T3 Code desktop build and register its t3code:// handler.",
-        { cause },
-      );
-    }
-    return "opened";
+  } catch (cause) {
+    throw new Error(
+      "Could not open the thread. Install a T3 Code desktop build with t3code:// thread link support.",
+      { cause },
+    );
   }
-
-  const name = await appName();
-  const url = threadDeepLink(
-    environmentId,
-    target.id,
-    await installedAppVersion(name),
-  );
-  if (url) {
-    await run("/usr/bin/open", ["-a", name, url]);
-    return "opened";
-  }
-
-  const query = paletteQuery(target);
-  await run("/usr/bin/open", ["-a", name]);
-  await run("/usr/bin/osascript", [
-    "-e",
-    `
-tell application "${escapeForAppleScript(name)}" to activate
-delay 0.35
-tell application "System Events"
-  keystroke "k" using command down
-  delay 0.35
-  keystroke "${escapeForAppleScript(query)}"
-end tell`,
-  ]);
-  const live = paletteThreads(await getShell(server));
-  // A thread that was just created can lag behind the shell projection.
-  const candidates = live.some((thread) => thread.id === target.id)
-    ? live
-    : [...live, target];
-  if (paletteMatchCount(candidates, query) !== 1) {
-    return "ambiguous";
-  }
-  // The user may have switched apps while the snapshot loaded. Bring T3 Code back
-  // and send Enter only if it really is in front, so the key never lands elsewhere.
-  const { stdout } = await run("/usr/bin/osascript", [
-    "-e",
-    `
-tell application "${escapeForAppleScript(name)}" to activate
-delay 0.3
-if frontmost of application "${escapeForAppleScript(name)}" then
-  tell application "System Events" to key code 36
-  return "opened"
-end if
-return "unfocused"`,
-  ]);
-  return stdout.trim() === "opened" ? "opened" : "unfocused";
 }
 
 export async function launchApp(): Promise<void> {
